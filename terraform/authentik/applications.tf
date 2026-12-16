@@ -17,17 +17,6 @@ module "onepassword_application" {
   item     = each.key
 }
 
-module "onepassword_agent_farm" {
-  source = "github.com/joryirving/terraform-1password-item.git?ref=HEAD"
-  vault  = "Kubernetes"
-  item   = "agent-farm"
-}
-
-locals {
-  agent_farm_proxy_token = module.onepassword_agent_farm.fields["AGENT_FARM_PROXY_TOKEN"]
-  agent_farm_edge_secret = module.onepassword_agent_farm.fields["AGENT_FARM_EDGE_SECRET"]
-}
-
 # Step 2: Parse the secrets using regex to extract client_id and client_secret
 locals {
   applications = {
@@ -119,141 +108,7 @@ resource "authentik_application" "application" {
   policy_engine_mode = "all"
 }
 
-# Public OAuth2 apps (PKCE required, no client_secret)
-locals {
-  public_oauth_apps = {
-    agent-farm = {
-      access_token_validity = "hours=4"
-      client_id             = "agent-farm"
-      group                 = authentik_group.admins.id
-      icon_url              = "https://cdn.jsdelivr.net/gh/selfhst/icons/png/kubernetes.png"
-      launch_url            = "https://agent-farm.${var.cluster_domain}"
-      redirect_uris = [
-        {
-          matching_mode     = "strict"
-          redirect_uri_type = "authorization"
-          url               = "https://agent-farm.${var.cluster_domain}/v1/auth/callback"
-        },
-        {
-          matching_mode     = "regex"
-          redirect_uri_type = "authorization"
-          url               = "^http://127\\.0\\.0\\.1:[0-9]+/callback$"
-        },
-      ]
-    }
-  }
-}
-
-resource "authentik_provider_oauth2" "oauth2_public" {
-  for_each            = local.public_oauth_apps
-  name                = each.key
-  client_id           = each.value.client_id
-  client_type         = "public"
-  authorization_flow  = authentik_flow.provider-authorization-implicit-consent.uuid
-  authentication_flow = data.authentik_flow.default-authentication-flow.id
-  invalidation_flow   = data.authentik_flow.default-provider-invalidation-flow.id
-  property_mappings = concat(
-    data.authentik_property_mapping_provider_scope.oauth2.ids,
-    [authentik_property_mapping_provider_scope.email_verified.id]
-  )
-  access_token_validity = each.value.access_token_validity
-  signing_key           = data.authentik_certificate_key_pair.generated.id
-  # Authentik 2026.5 defaults new providers to no allowed grants; set explicitly
-  grant_types           = ["authorization_code", "refresh_token"]
-  allowed_redirect_uris = each.value.redirect_uris
-}
-
-resource "authentik_application" "application_public" {
-  for_each           = local.public_oauth_apps
-  name               = title(each.key)
-  slug               = each.key
-  protocol_provider  = authentik_provider_oauth2.oauth2_public[each.key].id
-  group              = each.value.group
-  open_in_new_tab    = true
-  meta_icon          = each.value.icon_url
-  meta_launch_url    = each.value.launch_url
-  policy_engine_mode = "all"
-}
-
-resource "authentik_service_connection_kubernetes" "agent_farm" {
-  name  = "Agent Farm Kubernetes"
-  local = true
-}
-
-resource "authentik_provider_proxy" "agent_farm_portal" {
-  name = "agent-farm-portal"
-  property_mappings = concat(
-    [authentik_property_mapping_provider_scope.agent_farm_edge_secret.id],
-    local.agent_farm_proxy_default_mapping_ids
-  )
-  authorization_flow    = authentik_flow.provider-authorization-implicit-consent.uuid
-  authentication_flow   = data.authentik_flow.default-authentication-flow.id
-  invalidation_flow     = data.authentik_flow.default-provider-invalidation-flow.id
-  access_token_validity = "hours=4"
-  external_host         = "https://portal.${var.cluster_domain}"
-  internal_host         = "http://agent-farm-web.agent-farm.svc.cluster.local:3000"
-  # Static assets are not sensitive; a 302 mid-load breaks JS hydration.
-  skip_path_regex = "^/(_next/static|icon.svg|favicon.ico)"
-}
-
-resource "authentik_application" "agent_farm_portal" {
-  name               = "Agent Farm Portal"
-  slug               = "agent-farm-portal"
-  protocol_provider  = authentik_provider_proxy.agent_farm_portal.id
-  group              = authentik_group.admins.id
-  open_in_new_tab    = true
-  meta_icon          = "https://cdn.jsdelivr.net/gh/selfhst/icons/png/kubernetes.png"
-  meta_launch_url    = "https://portal.${var.cluster_domain}"
-  policy_engine_mode = "all"
-}
-
-resource "authentik_provider_proxy" "agent_farm_workspaces" {
-  name = "agent-farm-workspaces"
-  property_mappings = concat(
-    [authentik_property_mapping_provider_scope.agent_farm_proxy_token.id],
-    local.agent_farm_proxy_default_mapping_ids
-  )
-  authorization_flow    = authentik_flow.provider-authorization-implicit-consent.uuid
-  authentication_flow   = data.authentik_flow.default-authentication-flow.id
-  invalidation_flow     = data.authentik_flow.default-provider-invalidation-flow.id
-  access_token_validity = "hours=4"
-  mode                  = "forward_domain"
-  # Authentication URL host must be distinct from the portal provider's
-  # external_host: the outpost keys proxy routes on it, and sharing the host
-  # shadows the portal (404). This host is routed to the outpost via Home-Ops.
-  external_host = "https://agent-farm-auth.${var.cluster_domain}"
-  cookie_domain = var.cluster_domain
-}
-
-resource "authentik_application" "agent_farm_workspaces" {
-  name               = "Agent Farm Workspaces"
-  slug               = "agent-farm-workspaces"
-  protocol_provider  = authentik_provider_proxy.agent_farm_workspaces.id
-  group              = authentik_group.admins.id
-  open_in_new_tab    = true
-  meta_icon          = "https://cdn.jsdelivr.net/gh/selfhst/icons/png/kubernetes.png"
-  policy_engine_mode = "all"
-}
-
-resource "authentik_outpost" "agent_farm" {
-  name               = "Agent Farm"
-  service_connection = authentik_service_connection_kubernetes.agent_farm.id
-  protocol_providers = [
-    authentik_provider_proxy.agent_farm_portal.id,
-    authentik_provider_proxy.agent_farm_workspaces.id,
-  ]
-  config = jsonencode({
-    authentik_host       = "https://id.${var.cluster_domain}"
-    kubernetes_namespace = "agent-farm"
-    # Single replica: proxy sessions are pod-local, and multiple replicas
-    # round-robin into 302s / "oauth state does not match the session".
-    kubernetes_replicas     = 1
-    kubernetes_service_type = "ClusterIP"
-  })
-}
-
-# Agent Farm CLI: device-code login (approve on any browser-equipped device,
-# MFA included) issuing short-lived user tokens for SSH-over-WebSocket.
+# Keep the existing device flow because the default brand still references it.
 resource "authentik_flow" "agent_farm_device_code" {
   name           = "Agent Farm device code"
   title          = "Agent Farm device code"
@@ -262,36 +117,7 @@ resource "authentik_flow" "agent_farm_device_code" {
   authentication = "require_authenticated"
 }
 
-resource "authentik_provider_oauth2" "agent_farm_cli" {
-  name                = "agent-farm-cli"
-  client_id           = "agent-farm-cli"
-  client_type         = "public"
-  authorization_flow  = authentik_flow.provider-authorization-implicit-consent.uuid
-  authentication_flow = data.authentik_flow.default-authentication-flow.id
-  invalidation_flow   = data.authentik_flow.default-provider-invalidation-flow.id
-  # ponytail: no offline_access mapping (no managed scope exists in 2026.8), so
-  # CLI sessions re-run the 10-second device approval when the 4h token lapses.
-  property_mappings = concat(
-    data.authentik_property_mapping_provider_scope.oauth2.ids,
-    [authentik_property_mapping_provider_scope.email_verified.id]
-  )
-  access_token_validity = "hours=4"
-  access_code_validity  = "minutes=10"
-  signing_key           = data.authentik_certificate_key_pair.generated.id
-  grant_types           = ["urn:ietf:params:oauth:grant-type:device_code", "refresh_token"]
-  allowed_redirect_uris = []
-}
-
-resource "authentik_application" "agent_farm_cli" {
-  name               = "Agent Farm CLI"
-  slug               = "agent-farm-cli"
-  protocol_provider  = authentik_provider_oauth2.agent_farm_cli.id
-  group              = authentik_group.admins.id
-  policy_engine_mode = "all"
-}
-
-# Manage the default brand only to attach the device-code flow; branding fields
-# mirror the live values so the import produces no visual change.
+# Match the imported brand's live settings to preserve its appearance.
 resource "authentik_brand" "default" {
   domain              = "authentik-default"
   default             = true
